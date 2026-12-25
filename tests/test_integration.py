@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import secrets
+import signal
 import socket
 import sqlite3
 import subprocess
@@ -12,16 +13,16 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from unittest.mock import patch
 
-import grpc
 import httpx
-from google.protobuf.struct_pb2 import Struct
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
-from rpc import message, serve
+from rpc import serve
 from runtime.sandbox import service as sandbox
 from runtime.sandbox.lifecycle import config
 from runtime.tools.client import bridge
+from tests.go_registry import go_registry
+from tests.provider import provider
 
 
 class Phase(unittest.IsolatedAsyncioTestCase):
@@ -44,14 +45,31 @@ class Phase(unittest.IsolatedAsyncioTestCase):
         try:
             output, errors = await asyncio.wait_for(process.communicate(b"test"), timeout=20)
             self.assertEqual(process.returncode, 0, errors.decode())
-            self.assertEqual(json.loads(output), "guest output")
+            self.assertEqual(
+                json.loads(json.loads(output)), {"status": 0, "output": "3\n", "truncated": False}
+            )
         finally:
             if process.returncode is None:
                 process.kill()
                 await process.wait()
 
     async def test_live(self):
-        """Keep a session open across SQL changes and exercise both CLI clients."""
+        """Keep a session open across SQL changes."""
+        await self.exercise_services()
+
+    @unittest.skipUnless(
+        os.getenv("AGENT_TEST_ROOT") and os.getenv("REGISTRY_TEST_ROOT"),
+        "Set AGENT_TEST_ROOT, REGISTRY_TEST_ROOT and TEST_DATABASE_URL for cross-service tests",
+    )
+    async def test_go_registry_and_agent(self):
+        """Resolve a published config by system and agent ID through the real Go registry."""
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        registry_socket = await self.enterAsyncContext(go_registry(folder))
+        await self.exercise_services(
+            registry_socket, live_vm=os.getenv("RUN_FIRECRACKER_SMOKE") == "1"
+        )
+
+    async def exercise_services(self, registry_socket=None, *, live_vm=False):
         self.addCleanup(os.umask, os.umask(0o077))
         folder = self.enterContext(tempfile.TemporaryDirectory())
         keys = ("SANDBOX", "READ", "REGISTRY")
@@ -82,45 +100,27 @@ class Phase(unittest.IsolatedAsyncioTestCase):
 
         released = asyncio.Event()
 
+        real_machine = sandbox.machine
+
         @asynccontextmanager
-        async def fake_machine():
-            try:
+        async def observed_machine():
+            if live_vm:
+                async with real_machine() as path:
+                    yield path
+                self.assertFalse(Path(path).parent.exists())
+            else:
                 yield "private-guest"
-            finally:
-                released.set()
+            released.set()
 
         async def fake_invoke(path, name, args):
             self.assertEqual(
                 (path, name, args), ("private-guest", "run_python", {"code": "print(3)"})
             )
-            return "guest output"
+            return json.dumps({"status": 0, "output": "3\n", "truncated": False})
 
-        async def complete(req, ctx):
-            tools = json.loads(req["tools"])
-            self.assertIn("read_error_count", [t["function"]["name"] for t in tools])
-            history = json.loads(req["messages"])
-            self.assertEqual(history[0]["content"], "Pinned config")
-            self.assertEqual(req["agent_id"], "ops")
-            self.assertEqual(req["version"], 1)
-            self.assertCountEqual(
-                [t["function"]["name"] for t in tools], ["run_python", "read_error_count"]
-            )
-            if len(history) == 2:
-                name, args = "read_error_count", dict(item="checkout")
-            elif len(history) == 4:
-                self.assertEqual(history[-1]["content"], "3")
-                name, args = "run_python", dict(code="print(3)")
-            else:
-                return message(reply=json.dumps(dict(content=history[-1]["content"])))
-            call = dict(
-                id=str(len(history)),
-                type="function",
-                function=dict(name=name, arguments=json.dumps(args)),
-            )
-            return message(reply=json.dumps(dict(tool_calls=[call])))
-
-        self.enterContext(patch.object(sandbox, "machine", fake_machine))
-        self.enterContext(patch.object(sandbox.microvm, "invoke", fake_invoke))
+        self.enterContext(patch.object(sandbox, "machine", observed_machine))
+        if not live_vm:
+            self.enterContext(patch.object(sandbox.microvm, "invoke", fake_invoke))
         tasks = [
             asyncio.create_task(serve("Sandbox", {"Session": sandbox.session}, streaming=True)),
         ]
@@ -171,9 +171,12 @@ class Phase(unittest.IsolatedAsyncioTestCase):
                     result = await client.call_tool("read_error_count", {"item": "checkout"})
                     self.assertEqual(result.content[0].text, "3")
                     result = await client.call_tool("run_python", {"code": "print(3)"})
-                    self.assertEqual(result.content[0].text, "guest output")
+                    self.assertEqual(
+                        json.loads(result.content[0].text),
+                        {"status": 0, "output": "3\n", "truncated": False},
+                    )
                 await asyncio.wait_for(released.wait(), 5)
-                if os.getenv("AGENT_TEST_ROOT") and os.getenv("REGISTRY_TEST_ROOT"):
+                if registry_socket:
                     servers = Path(folder) / "servers.yaml"
                     servers.write_text(
                         json.dumps(
@@ -193,82 +196,31 @@ class Phase(unittest.IsolatedAsyncioTestCase):
                     agent_env = dict(
                         MCP_TOKEN=env["MCP_TOKEN"],
                         MCP_SERVERS_FILE=str(servers),
+                        AGENT_REGISTRY_SOCKET=registry_socket,
                         AGENT_SOCKET=folder + "/agent",
                         MODEL_SOCKET=folder + "/model",
                     )
-                    registry_root = os.getenv("REGISTRY_TEST_ROOT")
-                    if registry_root:
-                        agent_env["AGENT_REGISTRY_SOCKET"] = folder + "/agent-registry"
-                        registry_env = {
-                            "AGENT_REGISTRY_SOCKET": agent_env["AGENT_REGISTRY_SOCKET"],
-                            "AGENT_REGISTRY_DB": folder + "/agents.db",
-                        }
-                        python = os.getenv("REGISTRY_TEST_PYTHON", sys.executable)
-                        processes.append(
-                            subprocess.Popen(
-                                [python, "-m", "registry.server"],
-                                cwd=registry_root,
-                                env=registry_env,
-                            )
-                        )
-                        async with asyncio.timeout(10):
-                            while not Path(registry_env["AGENT_REGISTRY_SOCKET"]).exists():
-                                await asyncio.sleep(0.05)
-
-                        async def manage(method, **body):
-                            cli = await asyncio.create_subprocess_exec(
-                                python,
-                                "-m",
-                                "registry.cli",
-                                method,
-                                cwd=registry_root,
-                                env=registry_env,
-                                stdin=asyncio.subprocess.PIPE,
-                                stdout=asyncio.subprocess.PIPE,
-                                stderr=asyncio.subprocess.PIPE,
-                            )
-                            out, err = await cli.communicate(
-                                json.dumps(dict(agent_id="ops", **body)).encode()
-                            )
-                            self.assertEqual(cli.returncode, 0, err.decode())
-                            return json.loads(out)
-
-                        await manage(
-                            "CreateAgent",
-                            config=dict(
-                                system_prompt="Pinned config",
-                                model="test-model",
-                                access=[
-                                    dict(
-                                        server="workspace", tools=["read_error_count", "run_python"]
-                                    )
-                                ],
-                            ),
-                        )
-                        await manage("PublishAgent", version=1)
-                        await manage("SelectConfig", version=1, system="billing")
-                        await manage(
-                            "DraftAgent",
-                            expected_version=1,
-                            config=dict(system_prompt="Unpublished", model="test-model"),
-                        )
-                    # Model is an external test double, outside the MCP service config.
-                    model = grpc.aio.server()
-                    handler = grpc.unary_unary_rpc_method_handler(
-                        complete,
-                        request_deserializer=Struct.FromString,
-                        response_serializer=Struct.SerializeToString,
+                    endpoint, requests = self.enterContext(provider())
+                    model_env = dict(
+                        MODEL_SOCKET=agent_env["MODEL_SOCKET"],
+                        AGENT_REGISTRY_SOCKET=registry_socket,
+                        MODEL_ENV_FILE=os.devnull,
+                        ENABLE_DEFAULT_PROVIDER="false",
+                        MODEL_PROVIDERS=json.dumps(
+                            [dict(name="fixture", base_url=endpoint, api_key_env="FIXTURE_KEY")]
+                        ),
+                        FIXTURE_KEY="fixture-only",
                     )
-                    model.add_generic_rpc_handlers(
-                        (
-                            grpc.method_handlers_generic_handler(
-                                "phase.Model", {"Complete": handler}
-                            ),
+                    processes.append(
+                        subprocess.Popen(
+                            [os.environ.get("AGENT_TEST_PYTHON", sys.executable), "model.py"],
+                            cwd=os.environ["AGENT_TEST_ROOT"],
+                            env=model_env,
                         )
                     )
-                    model.add_insecure_port("unix:" + agent_env["MODEL_SOCKET"])
-                    await model.start()
-                    self.addAsyncCleanup(model.stop, 0)
+                    async with asyncio.timeout(15):
+                        while not Path(model_env["MODEL_SOCKET"]).exists():
+                            await asyncio.sleep(0.05)
                     processes.append(
                         subprocess.Popen(
                             [
@@ -283,17 +235,25 @@ class Phase(unittest.IsolatedAsyncioTestCase):
                     async with asyncio.timeout(15):
                         while not Path(agent_env["AGENT_SOCKET"]).exists():
                             await asyncio.sleep(0.05)
-                    commands = []
-                    if registry_root:
-                        commands.extend(
-                            [
-                                ("-m", "runtime", "--system", "billing"),
-                                ("phase1.py", "--agent-id", "ops"),
-                            ]
-                        )
-                    for args in commands:
+                    for args in [
+                        ("-m", "runtime", "--system", "billing"),
+                        ("phase1.py", "--agent-id", "ops"),
+                    ]:
                         released.clear()
+                        requests.clear()
                         await self.check_cli(agent_env, *args)
+                        self.assertEqual(len(requests), 3)
+                        for request in requests:
+                            self.assertEqual(request["model"], "test-model")
+                            self.assertEqual(request["temperature"], 0)
+                            self.assertEqual(request["messages"][0]["content"], "Pinned config")
+                        for request in requests[:2]:
+                            self.assertCountEqual(
+                                [t["function"]["name"] for t in request["tools"]],
+                                ["run_python", "read_error_count"],
+                            )
+                        self.assertEqual(requests[1]["messages"][-1]["content"], "3")
+                        self.assertNotIn("tools", requests[2])
                         await asyncio.wait_for(released.wait(), 5)
                 db.execute("UPDATE tools SET enabled=0 WHERE name='error_count'")
                 db.commit()
@@ -319,15 +279,18 @@ class Phase(unittest.IsolatedAsyncioTestCase):
 
         from runtime.sandbox import lifecycle
 
-        proc = Mock(returncode=None, wait=AsyncMock())
+        proc = Mock(pid=42, returncode=None, wait=AsyncMock())
         spawn = AsyncMock(return_value=proc)
         with (
-            patch.dict(os.environ, FC_KERNEL="guest.py", FC_IMAGE="guest.py"),
+            patch.dict(os.environ, FC_KERNEL="guest.py", FC_IMAGE="image/init"),
             patch.object(lifecycle.os, "geteuid", return_value=1000),
+            patch.object(lifecycle.os, "killpg") as terminate,
             patch.object(lifecycle.os, "access", return_value=True),
             patch.object(lifecycle.shutil, "which", return_value="/bin/firecracker"),
             patch.object(lifecycle.asyncio, "create_subprocess_exec", spawn),
-            patch.object(lifecycle.microvm, "invoke", AsyncMock(return_value='{"output":"ready"}')),
+            patch.object(
+                lifecycle.microvm, "invoke", AsyncMock(return_value='{"status":0,"output":"ready"}')
+            ),
         ):
             paths = []
             for _ in range(2):
@@ -338,6 +301,7 @@ class Phase(unittest.IsolatedAsyncioTestCase):
                         raise RuntimeError("test abort")
                 self.assertFalse(Path(sock).parent.exists())
             self.assertNotEqual(*paths)
-            self.assertEqual(proc.terminate.call_count, 2)
+            self.assertEqual(terminate.call_count, 2)
+            terminate.assert_called_with(42, signal.SIGTERM)
             self.assertEqual(proc.wait.await_count, 2)
             self.assertEqual(spawn.await_count, 2)

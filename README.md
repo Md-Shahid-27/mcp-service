@@ -43,6 +43,20 @@ export FC_KERNEL=/opt/agent/vmlinux
 
 BuildKit creates a Debian ext4 filesystem without mounting it on the host. The guest contains Python and /bin/sh. Add approved packages in the guest stage, rebuild and deploy a new immutable image version. Pin the base image digest and package versions before release. Keep kernel and image owned by an administrator and read-only to the worker. The kernel is separate from the root disk. lifecycle.py requires a non-root user with /dev/kvm access. Its real smoke test boots two VMs and checks shell-to-Python file sharing and cross-session isolation. Run this before enabling the agent.
 
+### Verify the worker and monitor sessions
+
+On the dedicated non-root KVM worker, set `FC_KERNEL` and `FC_IMAGE` as above. Install the Firecracker executable on the worker's trusted PATH and ensure the service account can access `/dev/kvm`. The same live smoke test can be included explicitly in a worker acceptance run.
+
+```sh
+RUN_FIRECRACKER_SMOKE=1 .venv/bin/python -m unittest -v tests.test_lifecycle.Lifecycle.test_live_firecracker
+```
+
+The test starts two fresh guests sequentially. It checks the guest UID, working directory, read-only root, absence of interfaces other than loopback, shell-to-Python file sharing, workspace isolation and host session directory removal. The normal test suite skips this real VM test.
+
+The standalone sandbox worker emits JSON events to stderr for each session. Group events by the random `session_id`. The `ready` event's `elapsed_ms` measures time from stream handling to guest readiness. A final `closed`, `failed`, `cancelled` or `timeout` event reports total duration and the number of commands that returned a guest response, including nonzero guest exits. Events omit code, results, socket paths and exception messages. A hard worker crash can leave an unmatched `starting` event.
+
+Use SIGTERM for an orderly worker stop. On session teardown the worker sends SIGTERM to the private process group, waits three seconds and escalates to SIGKILL if needed. A separate GNU timeout bounds guest lifetime even after a worker crash. After a hard crash, verify no process owns the session directory before manually removing stale files.
+
 ## Publish or revoke a read tool live
 
 Run in the same working directory with a trusted registry administrator account.
@@ -64,7 +78,17 @@ The workspace HTTP listener binds exclusively to loopback. This is a single auth
 
 ## Optional compatibility test
 
-With both agent and registry checkouts available, set REGISTRY_TEST_ROOT to the registry checkout, REGISTRY_TEST_PYTHON to its interpreter, AGENT_TEST_ROOT to its absolute path and AGENT_TEST_PYTHON to its environment's Python executable. Run `.venv/bin/python -m unittest tests.test_integration` to exercise both agent CLI clients against this service. The test uses a fake model and guest.
+The optional cross-service test requires the agent and Go registry checkouts, Go, Make, `psql` and a dedicated PostgreSQL test database with permission to create schemas. Install the Python dependencies in the MCP and agent checkouts first. From this repository run
+
+```sh
+export REGISTRY_TEST_ROOT="$(cd ../agent-registry && pwd)"
+export AGENT_TEST_ROOT="$(cd ../agent-service && pwd)"
+export AGENT_TEST_PYTHON="$AGENT_TEST_ROOT/.venv/bin/python"
+export TEST_DATABASE_URL="postgresql:///agent_registry_test"
+.venv/bin/python -m unittest -v tests.test_integration.Phase.test_go_registry_and_agent
+```
+
+The test builds Go binaries in a temporary directory, migrates a unique PostgreSQL schema, and starts the registry on a private Unix socket. It publishes a revision, pins it to a system, creates a newer draft and exercises both agent CLI clients through the real model worker. A local Chat Completions fixture checks provider routing and the two-call tool budget. The guest is simulated by default. On the dedicated KVM worker, set `RUN_FIRECRACKER_SMOKE=1` with the image and kernel settings above to use actual VMs for the same cross-service test. Cleanup drops the test schema. The normal MCP-only suite runs without PostgreSQL when the checkout variables are unset.
 
 The root Dockerfile, server.py and storage.py build the legacy file-only MCP image with `docker build -t scratch-mcp:local .`. The Firecracker build uses image/Dockerfile.
 
@@ -78,5 +102,3 @@ The [gRPC contract](reads.proto) defines phase.Registry, phase.Reads and phase.S
 | Registry/Resolve | name | Internal dataset identifier |
 | Reads/Call | name and item | Published value |
 | Sandbox/Session | Bidirectional stream of name and code | Initial ready flag, then one output per request |
-
-The test starts the registry, creates and publishes an agent, selects it for a system, appends an unpublished draft and verifies both CLI selection paths. All temporary databases and sockets live in a private test directory.

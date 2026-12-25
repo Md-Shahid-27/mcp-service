@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import shutil
+import signal
 import tempfile
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
@@ -54,6 +55,8 @@ async def _launch(directory: Path) -> asyncio.subprocess.Process:
         raise ValueError("FC_KERNEL and FC_IMAGE are required")
     kernel = Path(sandbox.FC_KERNEL).resolve(strict=True)
     image = Path(sandbox.FC_IMAGE).resolve(strict=True)
+    if not kernel.is_file() or not image.is_file() or kernel.samefile(image):
+        raise ValueError("Expected separate kernel and root filesystem files")
     (directory / CONFIG_FILE).write_text(json.dumps(config(kernel, image)))
 
     # A separate process deadline covers a worker crash during the session.
@@ -81,7 +84,8 @@ async def _wait_for_guest(process: asyncio.subprocess.Process, socket: str) -> N
         while process.returncode is None:
             try:
                 reply = await microvm.invoke(socket, "run_shell", {"code": "printf ready"})
-                if json.loads(reply).get("output") == "ready":
+                probe = json.loads(reply)
+                if probe.get("status") == 0 and probe.get("output") == "ready":
                     return
             except (OSError, asyncio.IncompleteReadError):
                 # The VSOCK listener may still be starting.
@@ -90,33 +94,70 @@ async def _wait_for_guest(process: asyncio.subprocess.Process, socket: str) -> N
         raise RuntimeError("Firecracker exited during boot")
 
 
+async def _reap(process: asyncio.subprocess.Process) -> None:
+    """Signal the entire private timeout/Firecracker group, then wait for the wrapper."""
+    if process.returncode is None:
+        with suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGTERM)
+        try:
+            async with asyncio.timeout(3):
+                await process.wait()
+            return
+        except TimeoutError:
+            if process.returncode is None:
+                with suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+    await process.wait()
+
+
+async def _finish(task: asyncio.Task) -> None:
+    """Delay caller cancellation until the owned subprocess is accounted for."""
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancelled = True
+    task.result()
+    if cancelled:
+        raise asyncio.CancelledError
+
+
 @asynccontextmanager
 async def machine() -> AsyncIterator[str]:
-    """Yield a ready socket, then reap the process before removing its files."""
+    """Own the launch task even if the caller disconnects while spawning."""
     with tempfile.TemporaryDirectory(prefix="agent-") as folder:
         directory = Path(folder)
         socket = str(directory / SOCKET_FILE)
-        process = await _launch(directory)
+        launch = asyncio.create_task(_launch(directory))
         try:
-            await _wait_for_guest(process, socket)
+            await _finish(launch)
+            await _wait_for_guest(launch.result(), socket)
             yield socket
         finally:
-            if process.returncode is None:
-                with suppress(ProcessLookupError):
-                    process.terminate()
-            await process.wait()
+            if not launch.cancelled() and launch.exception() is None:
+                await _finish(asyncio.create_task(_reap(launch.result())))
 
 
 async def smoke() -> None:
     """Check shared files within a session and a clean workspace between sessions."""
     probes = [
         ("run_shell", "test ! -e probe && echo 42 > probe"),
-        ("run_python", 'assert int(open("probe").read()) == 42'),
+        (
+            "run_python",
+            "import os, socket\n"
+            "assert os.getuid() == 10001 and os.getcwd() == '/work'\n"
+            "assert os.statvfs('/').f_flag & os.ST_RDONLY\n"
+            "assert all(name == 'lo' for _, name in socket.if_nameindex())\n"
+            'assert int(open("probe").read()) == 42',
+        ),
     ]
     for _ in range(2):
-        async with machine() as socket:
+        async with asyncio.timeout(get_settings().sandbox.SESSION_TIMEOUT), machine() as socket:
             for name, code in probes:
                 reply = await microvm.invoke(socket, name, {"code": code})
                 if json.loads(reply).get("status") != 0:
                     raise RuntimeError("VM isolation smoke test failed")
+        if Path(socket).parent.exists():
+            raise RuntimeError("VM session directory leaked")
     print("Two VM sessions passed")
