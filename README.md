@@ -64,7 +64,7 @@ The workspace HTTP listener binds exclusively to loopback. This is a single auth
 
 ## Optional compatibility test
 
-With an agent checkout and its own Python environment available, set AGENT_TEST_ROOT to its absolute path and AGENT_TEST_PYTHON to its environment's Python executable. Run `.venv/bin/python -m unittest tests.test_integration` to exercise both agent CLI clients against this service. The test uses a fake model and guest.
+With both agent and registry checkouts available, set REGISTRY_TEST_ROOT to the registry checkout, REGISTRY_TEST_PYTHON to its interpreter, AGENT_TEST_ROOT to its absolute path and AGENT_TEST_PYTHON to its environment's Python executable. Run `.venv/bin/python -m unittest tests.test_integration` to exercise both agent CLI clients against this service. The test uses a fake model and guest.
 
 The root Dockerfile, server.py and storage.py build the legacy file-only MCP image with `docker build -t scratch-mcp:local .`. The Firecracker build uses image/Dockerfile.
 
@@ -79,4 +79,4 @@ The [gRPC contract](reads.proto) defines phase.Registry, phase.Reads and phase.S
 | Reads/Call | name and item | Published value |
 | Sandbox/Session | Bidirectional stream of name and code | Initial ready flag, then one output per request |
 
-For the three-repository integration test, also set REGISTRY_TEST_ROOT to the agent-registry checkout and REGISTRY_TEST_PYTHON to a compatible interpreter. The test starts the registry, creates and publishes an agent, selects it for a system, appends an unpublished draft and verifies both CLI selection paths. All temporary databases and sockets live in a private test directory.
+The test starts the registry, creates and publishes an agent, selects it for a system, appends an unpublished draft and verifies both CLI selection paths. All temporary databases and sockets live in a private test directory.

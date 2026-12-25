@@ -99,12 +99,12 @@ class Phase(unittest.IsolatedAsyncioTestCase):
             tools = json.loads(req["tools"])
             self.assertIn("read_error_count", [t["function"]["name"] for t in tools])
             history = json.loads(req["messages"])
-            if history[1]["content"] == "Pinned config":
-                self.assertEqual(req["model"], "test-model")
-                self.assertCountEqual(
-                    [tool["function"]["name"] for tool in tools], ["run_python", "read_error_count"]
-                )
-                history = history[1:]
+            self.assertEqual(history[0]["content"], "Pinned config")
+            self.assertEqual(req["agent_id"], "ops")
+            self.assertEqual(req["version"], 1)
+            self.assertCountEqual(
+                [t["function"]["name"] for t in tools], ["run_python", "read_error_count"]
+            )
             if len(history) == 2:
                 name, args = "read_error_count", dict(item="checkout")
             elif len(history) == 4:
@@ -173,7 +173,7 @@ class Phase(unittest.IsolatedAsyncioTestCase):
                     result = await client.call_tool("run_python", {"code": "print(3)"})
                     self.assertEqual(result.content[0].text, "guest output")
                 await asyncio.wait_for(released.wait(), 5)
-                if os.getenv("AGENT_TEST_ROOT"):
+                if os.getenv("AGENT_TEST_ROOT") and os.getenv("REGISTRY_TEST_ROOT"):
                     servers = Path(folder) / "servers.yaml"
                     servers.write_text(
                         json.dumps(
@@ -250,7 +250,7 @@ class Phase(unittest.IsolatedAsyncioTestCase):
                         await manage(
                             "DraftAgent",
                             expected_version=1,
-                            config=dict(system_prompt="Unpublished"),
+                            config=dict(system_prompt="Unpublished", model="test-model"),
                         )
                     # Model is an external test double, outside the MCP service config.
                     model = grpc.aio.server()
@@ -283,7 +283,7 @@ class Phase(unittest.IsolatedAsyncioTestCase):
                     async with asyncio.timeout(15):
                         while not Path(agent_env["AGENT_SOCKET"]).exists():
                             await asyncio.sleep(0.05)
-                    commands = [("phase1.py",), ("-m", "runtime")]
+                    commands = []
                     if registry_root:
                         commands.extend(
                             [
