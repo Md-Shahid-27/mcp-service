@@ -117,6 +117,9 @@ async def go_registry(folder):
                 config=dict(
                     system_prompt="Pinned config",
                     model="test-model",
+                    provider="fixture",
+                    max_tool_calls=2,
+                    temperature=0,
                     access=[dict(server="workspace", tools=["read_error_count", "run_python"])],
                 ),
             )
