@@ -1,0 +1,14 @@
+__pycache__/
+.venv/
+run/
+*.db*
+*.ext4
+vmlinux*
+out/
+.env
+
+.ruff_cache/
+
+.env.*
+!.env.example
+local.yaml

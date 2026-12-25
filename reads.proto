@@ -1,0 +1,13 @@
+syntax = "proto3";
+package phase;
+import "google/protobuf/struct.proto";
+service Reads {
+  rpc Call(google.protobuf.Struct) returns (google.protobuf.Struct);
+}
+service Registry {
+  rpc List(google.protobuf.Struct) returns (google.protobuf.Struct);
+  rpc Resolve(google.protobuf.Struct) returns (google.protobuf.Struct);
+}
+service Sandbox {
+  rpc Session(stream google.protobuf.Struct) returns (stream google.protobuf.Struct);
+}

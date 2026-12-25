@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mount -t tmpfs -o nosuid,nodev,size=128m,uid=10001,gid=10001,mode=0700 tmpfs /work
+mount -t tmpfs -o nosuid,nodev,size=16m,mode=1777 tmpfs /tmp
+cd /work
+ulimit -n 128
+exec setpriv --reuid=10001 --regid=10001 --clear-groups --no-new-privs --bounding-set=-all /usr/bin/python3 -IB /opt/guest.py
