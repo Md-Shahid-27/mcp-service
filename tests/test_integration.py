@@ -22,6 +22,7 @@ from rpc import message, serve
 from runtime.sandbox import service as sandbox
 from runtime.sandbox.lifecycle import config
 from runtime.tools.client import bridge
+from tests.go_registry import go_registry
 
 
 class Phase(unittest.IsolatedAsyncioTestCase):
@@ -51,7 +52,20 @@ class Phase(unittest.IsolatedAsyncioTestCase):
                 await process.wait()
 
     async def test_live(self):
-        """Keep a session open across SQL changes and exercise both CLI clients."""
+        """Keep a session open across SQL changes."""
+        await self.exercise_services()
+
+    @unittest.skipUnless(
+        os.getenv("AGENT_TEST_ROOT") and os.getenv("REGISTRY_TEST_ROOT"),
+        "Set AGENT_TEST_ROOT, REGISTRY_TEST_ROOT and TEST_DATABASE_URL for cross-service tests",
+    )
+    async def test_go_registry_and_agent(self):
+        """Resolve a published config by system and agent ID through the real Go registry."""
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        registry_socket = await self.enterAsyncContext(go_registry(folder))
+        await self.exercise_services(registry_socket)
+
+    async def exercise_services(self, registry_socket=None):
         self.addCleanup(os.umask, os.umask(0o077))
         folder = self.enterContext(tempfile.TemporaryDirectory())
         keys = ("SANDBOX", "READ", "REGISTRY")
@@ -173,7 +187,7 @@ class Phase(unittest.IsolatedAsyncioTestCase):
                     result = await client.call_tool("run_python", {"code": "print(3)"})
                     self.assertEqual(result.content[0].text, "guest output")
                 await asyncio.wait_for(released.wait(), 5)
-                if os.getenv("AGENT_TEST_ROOT") and os.getenv("REGISTRY_TEST_ROOT"):
+                if registry_socket:
                     servers = Path(folder) / "servers.yaml"
                     servers.write_text(
                         json.dumps(
@@ -193,65 +207,10 @@ class Phase(unittest.IsolatedAsyncioTestCase):
                     agent_env = dict(
                         MCP_TOKEN=env["MCP_TOKEN"],
                         MCP_SERVERS_FILE=str(servers),
+                        AGENT_REGISTRY_SOCKET=registry_socket,
                         AGENT_SOCKET=folder + "/agent",
                         MODEL_SOCKET=folder + "/model",
                     )
-                    registry_root = os.getenv("REGISTRY_TEST_ROOT")
-                    if registry_root:
-                        agent_env["AGENT_REGISTRY_SOCKET"] = folder + "/agent-registry"
-                        registry_env = {
-                            "AGENT_REGISTRY_SOCKET": agent_env["AGENT_REGISTRY_SOCKET"],
-                            "AGENT_REGISTRY_DB": folder + "/agents.db",
-                        }
-                        python = os.getenv("REGISTRY_TEST_PYTHON", sys.executable)
-                        processes.append(
-                            subprocess.Popen(
-                                [python, "-m", "registry.server"],
-                                cwd=registry_root,
-                                env=registry_env,
-                            )
-                        )
-                        async with asyncio.timeout(10):
-                            while not Path(registry_env["AGENT_REGISTRY_SOCKET"]).exists():
-                                await asyncio.sleep(0.05)
-
-                        async def manage(method, **body):
-                            cli = await asyncio.create_subprocess_exec(
-                                python,
-                                "-m",
-                                "registry.cli",
-                                method,
-                                cwd=registry_root,
-                                env=registry_env,
-                                stdin=asyncio.subprocess.PIPE,
-                                stdout=asyncio.subprocess.PIPE,
-                                stderr=asyncio.subprocess.PIPE,
-                            )
-                            out, err = await cli.communicate(
-                                json.dumps(dict(agent_id="ops", **body)).encode()
-                            )
-                            self.assertEqual(cli.returncode, 0, err.decode())
-                            return json.loads(out)
-
-                        await manage(
-                            "CreateAgent",
-                            config=dict(
-                                system_prompt="Pinned config",
-                                model="test-model",
-                                access=[
-                                    dict(
-                                        server="workspace", tools=["read_error_count", "run_python"]
-                                    )
-                                ],
-                            ),
-                        )
-                        await manage("PublishAgent", version=1)
-                        await manage("SelectConfig", version=1, system="billing")
-                        await manage(
-                            "DraftAgent",
-                            expected_version=1,
-                            config=dict(system_prompt="Unpublished", model="test-model"),
-                        )
                     # Model is an external test double, outside the MCP service config.
                     model = grpc.aio.server()
                     handler = grpc.unary_unary_rpc_method_handler(
@@ -283,15 +242,10 @@ class Phase(unittest.IsolatedAsyncioTestCase):
                     async with asyncio.timeout(15):
                         while not Path(agent_env["AGENT_SOCKET"]).exists():
                             await asyncio.sleep(0.05)
-                    commands = []
-                    if registry_root:
-                        commands.extend(
-                            [
-                                ("-m", "runtime", "--system", "billing"),
-                                ("phase1.py", "--agent-id", "ops"),
-                            ]
-                        )
-                    for args in commands:
+                    for args in [
+                        ("-m", "runtime", "--system", "billing"),
+                        ("phase1.py", "--agent-id", "ops"),
+                    ]:
                         released.clear()
                         await self.check_cli(agent_env, *args)
                         await asyncio.wait_for(released.wait(), 5)

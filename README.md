@@ -64,7 +64,17 @@ The workspace HTTP listener binds exclusively to loopback. This is a single auth
 
 ## Optional compatibility test
 
-With both agent and registry checkouts available, set REGISTRY_TEST_ROOT to the registry checkout, REGISTRY_TEST_PYTHON to its interpreter, AGENT_TEST_ROOT to its absolute path and AGENT_TEST_PYTHON to its environment's Python executable. Run `.venv/bin/python -m unittest tests.test_integration` to exercise both agent CLI clients against this service. The test uses a fake model and guest.
+The optional cross-service test requires the agent and Go registry checkouts, Go, Make, `psql` and a dedicated PostgreSQL test database with permission to create schemas. Install the Python dependencies in the MCP and agent checkouts first. From this repository run
+
+```sh
+export REGISTRY_TEST_ROOT="$(cd ../agent-registry && pwd)"
+export AGENT_TEST_ROOT="$(cd ../agent-service && pwd)"
+export AGENT_TEST_PYTHON="$AGENT_TEST_ROOT/.venv/bin/python"
+export TEST_DATABASE_URL="postgresql:///agent_registry_test"
+.venv/bin/python -m unittest -v tests.test_integration.Phase.test_go_registry_and_agent
+```
+
+The test builds Go binaries in a temporary directory, migrates a unique PostgreSQL schema, and starts the registry on a private Unix socket. It publishes a revision, pins it to a system, creates a newer draft and exercises both agent CLI clients with a fake model and guest. Cleanup drops the test schema. The normal MCP-only suite runs without PostgreSQL when the checkout variables are unset.
 
 The root Dockerfile, server.py and storage.py build the legacy file-only MCP image with `docker build -t scratch-mcp:local .`. The Firecracker build uses image/Dockerfile.
 
@@ -78,5 +88,3 @@ The [gRPC contract](reads.proto) defines phase.Registry, phase.Reads and phase.S
 | Registry/Resolve | name | Internal dataset identifier |
 | Reads/Call | name and item | Published value |
 | Sandbox/Session | Bidirectional stream of name and code | Initial ready flag, then one output per request |
-
-The test starts the registry, creates and publishes an agent, selects it for a system, appends an unpublished draft and verifies both CLI selection paths. All temporary databases and sockets live in a private test directory.
